@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Payment — Starlog</title>
+<link rel="icon" href="favicon.png">
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="starlog.css">
+</head>
+<body>
+<div data-header="market.html">
+</div><main class="wrap page">
+  <div class="split">
+    <section class="surface reveal">
+      <h1 style="font-size:22px">Secure Payment</h1>
+      <p class="muted small mt-1">Choose your payment method.</p>
+
+      <div class="payment-methods mt-3" role="group" aria-label="Choose your payment method">
+        <button type="button" class="payment-method" id="chooseCard" aria-expanded="false">
+          <strong>Card payment</strong>
+          <span class="muted small">Pay with your card through Paystack.</span>
+        </button>
+        <button type="button" class="payment-method" id="chooseBank" aria-expanded="false">
+          <strong>Bank transfer</strong>
+          <span class="muted small">Transfer to Starlog's payment account.</span>
+        </button>
+      </div>
+
+      <section class="surface payment-panel hidden mt-3" id="cardPanel" aria-hidden="true">
+        <h2 style="font-size:18px">Card payment</h2>
+        <p class="muted small mt-1">Continue to Paystack Checkout to enter your card details. Starlog does not collect your card number, CVV or expiry date.</p>
+        <button class="btn btn-gold btn-block btn-lg mt-3" id="authorize">Continue to Paystack</button>
+      </section>
+
+      <section class="surface payment-panel hidden mt-3" id="bankPanel" aria-hidden="true">
+        <h2 style="font-size:18px">Bank transfer</h2>
+        <div id="bankDetails" class="meta mt-2"></div>
+        <button class="btn btn-outline btn-block mt-2" id="copyAccount">Copy account number</button>
+        <button class="btn btn-primary btn-block btn-lg mt-3" id="bankSent">I have sent the transfer</button>
+        <p class="hint">Your order remains pending until the transfer is verified.</p>
+      </section>
+    </section>
+
+    <aside class="surface reveal" id="summary"></aside>
+  </div>
+</main><div data-footer></div><script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script><script src="https://js.paystack.co/v2/inline.js"></script><script src="starlog.js"></script><script src="starlog-data.js"></script><script>
+document.addEventListener("DOMContentLoaded", async function () {
+  var user = await guardPage();
+  if (!user) return;
+  var order = await dbOrder(query("order") || query("id"));
+  if (!order) {
+    document.getElementById("summary").innerHTML = '<h2 style="font-size:19px">Order not found</h2>';
+    return;
+  }
+
+  var discount = Number(order.discount_percent || 0);
+  var listPrice = Number(order.list_price || 0);
+  document.getElementById("summary").innerHTML =
+    '<h2 style="font-size:19px">Order summary</h2>' +
+    '<div class="meta mt-2">' +
+    '<div><span class="muted">Order</span><strong>#' + order.id.slice(0, 8).toUpperCase() + '</strong></div>' +
+    '<div><span class="muted">Package</span><strong>' + esc(order.complexity_level) + '</strong></div>' +
+    (discount > 0 ? '<div><span class="muted">List price</span><strong>' + formatNaira(listPrice || Number(order.total_price)) + '</strong></div><div><span class="muted">Referral discount</span><strong>8% off your first design</strong></div>' : '') +
+    '<div><span class="muted">Total</span><strong class="price">' + formatNaira(Number(order.total_price)) + '</strong></div>' +
+    '<div><span class="muted">Status</span><strong>' + esc(order.order_status) + '</strong></div>' +
+    '</div>';
+
+  var cfg = await appSettings();
+  var bankTransfer = null;
+
+  function normalizePaymentAmount(value, fallback) {
+    var n = Number(value);
+    var base = Number(fallback || 0);
+    if (!Number.isFinite(n) || n <= 0) return base;
+    // Paystack charge responses use kobo; Starlog displays NGN.
+    if (base > 0 && n >= base * 100) return n / 100;
+    return n;
+  }
+
+  function renderBankDetails(data) {
+    bankTransfer = data || null;
+    var bank = data && data.bank ? (data.bank.name || data.bank.slug || "Paystack") : "Paystack";
+    var accountNumber = data && data.account_number;
+    var accountName = data && data.account_name;
+    var expires = data && data.account_expires_at;
+    var transactionRef = data && data.transaction_reference;
+
+    document.getElementById("bankDetails").innerHTML =
+      '<div><span class="muted">Bank Name</span><strong>' + esc(bank) + '</strong></div>' +
+      '<div><span class="muted">Account Number</span><strong>' + esc(accountNumber || "Generating…") + '</strong></div>' +
+      '<div><span class="muted">Account Name</span><strong>' + esc(accountName || "Paystack") + '</strong></div>' +
+      '<div><span class="muted">Amount</span><strong class="price">' + formatNaira(normalizePaymentAmount(data && data.amount, order.total_price)) + '</strong></div>' +
+      (transactionRef ? '<div><span class="muted">Transfer Reference</span><strong>' + esc(transactionRef) + '</strong></div>' : '') +
+      (expires ? '<div><span class="muted">Account expires</span><strong>' + esc(new Date(expires).toLocaleString()) + '</strong></div>' : '') +
+      '<p class="hint mt-2">Paystack created this temporary account for this order. Transfer the exact amount shown above. The account is tied to this transaction.</p>';
+
+    var copyBtn = document.getElementById("copyAccount");
+    copyBtn.disabled = !accountNumber;
+    document.getElementById("bankSent").disabled = !accountNumber;
+    copyBtn.textContent = "Copy account number";
+  }
+
+  renderBankDetails(null);
+
+  var cardBtn = document.getElementById("chooseCard");
+  var bankBtn = document.getElementById("chooseBank");
+  var cardPanel = document.getElementById("cardPanel");
+  var bankPanel = document.getElementById("bankPanel");
+
+  function selectMethod(method) {
+    var card = method === "card";
+    cardPanel.classList.toggle("hidden", !card);
+    bankPanel.classList.toggle("hidden", card);
+    cardPanel.setAttribute("aria-hidden", String(!card));
+    bankPanel.setAttribute("aria-hidden", String(card));
+    cardBtn.classList.toggle("active", card);
+    bankBtn.classList.toggle("active", !card);
+    cardBtn.setAttribute("aria-expanded", String(card));
+    bankBtn.setAttribute("aria-expanded", String(!card));
+  }
+
+  cardBtn.onclick = function () { selectMethod("card"); };
+  bankBtn.onclick = function () {
+    selectMethod("bank");
+    if (!bankTransfer) loadBankTransfer();
+  };
+
+  document.getElementById("copyAccount").onclick = async function () {
+    var accountNumber = bankTransfer && bankTransfer.account_number;
+    if (!accountNumber) { toast("Generate the Paystack transfer account first.", "error"); return; }
+    try {
+      await navigator.clipboard.writeText(accountNumber);
+      toast("Account number copied!", "success");
+    } catch (e) {
+      toast("Could not copy the account number.", "error");
+    }
+  };
+
+  async function loadBankTransfer() {
+    var btn = document.getElementById("chooseBank");
+    btn.disabled = true;
+    document.getElementById("bankDetails").innerHTML = '<p class="muted">Generating your Paystack transfer account…</p>';
+    document.getElementById("copyAccount").disabled = true;
+    document.getElementById("bankSent").disabled = true;
+    try {
+      var data = await createBankTransfer(order.id);
+      renderBankDetails(data);
+      if (data && data.status === "success") {
+        toast("Payment is already verified.", "success");
+      } else {
+        toast("Your temporary Paystack transfer account is ready.", "success");
+      }
+    } catch (e) {
+      document.getElementById("bankDetails").innerHTML = '<p class="error">' + esc(e.message || "Could not create the Paystack transfer account.") + '</p>';
+      toast(e.message, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  document.getElementById("bankSent").onclick = async function () {
+    var btn = this;
+    var reference = bankTransfer && bankTransfer.reference;
+    if (!reference) { toast("Generate the Paystack transfer account first.", "error"); return; }
+    btn.disabled = true;
+    btn.textContent = "Checking payment…";
+    try {
+      var v = await verifyPayment(reference);
+      if (v.verified) {
+        toast("Payment verified successfully.", "success");
+        setTimeout(function () { location.href = "dashboard.html"; }, 800);
+      } else {
+        toast("Paystack has not confirmed the transfer yet. Please wait a moment and check again.", "error");
+        btn.disabled = false;
+        btn.textContent = "I have sent the transfer";
+      }
+    } catch (e) {
+      toast(e.message, "error");
+      btn.disabled = false;
+      btn.textContent = "I have sent the transfer";
+    }
+  };
+
+  document.getElementById("authorize").onclick = async function () {
+    var btn = this;
+    btn.disabled = true;
+    btn.textContent = "Opening Paystack…";
+    try {
+      var init = await initializeCardPayment(order.id, user.email);
+      if (!init || !init.access_code) throw new Error("Paystack did not return a valid checkout code.");
+      var popup = new PaystackPop();
+      popup.onSuccess = async function (tx) {
+        try {
+          var v = await verifyPayment(tx.reference || init.reference);
+          if (v.verified) {
+            toast("Payment verified successfully.", "success");
+            setTimeout(function () { location.href = "dashboard.html"; }, 800);
+          } else {
+            toast("Payment is still pending verification.", "error");
+          }
+        } catch (e) {
+          toast(e.message, "error");
+        }
+      };
+      popup.onCancel = function () {
+        toast("Payment cancelled.", "error");
+        btn.disabled = false;
+        btn.textContent = "Continue to Paystack";
+      };
+      popup.onError = function (err) {
+        toast((err && err.message) || "Paystack checkout error.", "error");
+        btn.disabled = false;
+        btn.textContent = "Continue to Paystack";
+      };
+      popup.resumeTransaction(init.access_code);
+    } catch (e) {
+      toast(e.message, "error");
+      btn.disabled = false;
+      btn.textContent = "Continue to Paystack";
+    }
+  };
+
+  initReveal();
+});
+function esc(v) {
+  return String(v == null ? "" : v).replace(/[&<>\"]/g, function (c) {
+    return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"})[c];
+  });
+}
+</script><script src="assistant.js" defer></script>
+</body></html>
